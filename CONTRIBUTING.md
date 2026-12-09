@@ -200,15 +200,17 @@ ln -sf "$(pwd)/venv/bin/hermes" ~/.local/bin/hermes
 
 ### Run tests
 
-```bash
-# Preferred — matches CI (hermetic `env -i`, per-file subprocess isolation
-# via run_tests_parallel.py, worker count auto-scaled); see AGENTS.md
-scripts/run_tests.sh
+Use `scripts/run_tests.sh` for Python tests so your environment matches CI.
+Pass the test file or directory covering your change, for example:
 
-# Alternative (activate the venv first). The wrapper is still recommended
-# for parity with GitHub Actions before you open a PR:
-pytest tests/ -v
+```bash
+scripts/run_tests.sh tests/gateway/
 ```
+
+Run the wrapper without arguments for the full Python suite when changes
+span subsystems or their impact is unclear. For other changes, select the
+checks for the affected consumer. For example, validate links in a prose
+edit and build the docs site when changing its generated pages.
 
 ---
 
@@ -928,8 +930,8 @@ refactor/description   # Code restructuring
 
 ### Before submitting
 
-1. **Run tests**: `scripts/run_tests.sh` (recommended; same as CI) or `pytest tests/ -v` with the project venv activated
-2. **Test manually**: Run `hermes` and exercise the code path you changed
+1. **Verify the change** with the checks described under [Run tests](#run-tests).
+2. **Exercise user-visible behavior** through the affected entry point when the change alters how Hermes runs.
 3. **Check cross-platform impact**: If you touch file I/O, process management, or terminal handling, consider macOS, Linux, and WSL2
 4. **Keep PRs focused**: One logical change per PR. Don't mix a bug fix with a refactor with a new feature.
 
