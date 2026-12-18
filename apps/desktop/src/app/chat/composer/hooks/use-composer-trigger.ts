@@ -36,6 +36,26 @@ import { detectTrigger, textBeforeCaret, type TriggerState } from '../text-utils
  * prose off and stranded a partial `folder:` in front of the chip, because the
  * window it removed wasn't the token the user was typing.
  */
+/** The keyup half of trigger detection, shared by both composers.
+ *
+ *  If the open popover already consumed this key in keydown (Arrow/Enter/Tab/
+ *  Escape), skip the refresh: those keys never edit text, and for Escape the
+ *  keydown already closed the menu — refreshing here would re-detect the
+ *  still-present `/` and instantly reopen it. It reads a ref set during keydown
+ *  rather than `trigger`, because by keyup time React has re-rendered and
+ *  `trigger` may already be null. */
+export function triggerKeyUpHandler(consumedRef: MutableRefObject<boolean>, refreshTrigger: () => void) {
+  return () => {
+    if (consumedRef.current) {
+      consumedRef.current = false
+
+      return
+    }
+
+    window.setTimeout(refreshTrigger, 0)
+  }
+}
+
 export function rebuildAroundCaret(editor: HTMLDivElement, tokenLength: number, insert: DocumentFragment | string) {
   const current = composerPlainText(editor)
   const caret = caretOffsetInEditor(editor)
@@ -83,6 +103,21 @@ interface UseComposerTriggerOptions {
   slash: CompletionSource
 }
 
+/** The fields that decide the completion popover. */
+export function sameTriggerState(previous: TriggerState | null, detected: TriggerState | null): boolean {
+  return (
+    previous === detected ||
+    (previous !== null &&
+      detected !== null &&
+      previous.kind === detected.kind &&
+      previous.query === detected.query &&
+      previous.inline === detected.inline &&
+      previous.scope === detected.scope &&
+      previous.tokenLength === detected.tokenLength &&
+      previous.value === detected.value)
+  )
+}
+
 /**
  * Trigger / completion engine: `@`/`/` detection against the live editor, the
  * adapter-driven item list, the open popover's selection state, and the chip
@@ -92,6 +127,47 @@ interface UseComposerTriggerOptions {
  * exposed so keydown can mark a navigation/control key as handled and the
  * subsequent keyup skips its refresh.
  */
+/** True when the caret sits inside a plain prose word (no `@`, `/`, `:` in the active token and
+ *  the prompt does not start with `/`), letting `refreshTrigger` skip O(n) DOM Range work. */
+function caretInPlainProseWord(editor: HTMLDivElement): boolean {
+  const sel = window.getSelection()
+
+  if (!sel || !sel.isCollapsed || !sel.anchorNode || sel.anchorNode.nodeType !== Node.TEXT_NODE) {
+    return false
+  }
+
+  if (!editor.contains(sel.anchorNode)) {
+    return false
+  }
+
+  const nodeText = sel.anchorNode.textContent ?? ''
+  let i = Math.min(sel.anchorOffset, nodeText.length) - 1
+
+  while (i >= 0 && !/\s/.test(nodeText[i]!)) {
+    const ch = nodeText[i]
+
+    if (ch === '@' || ch === '/' || ch === ':') {
+      return false
+    }
+
+    i -= 1
+  }
+
+  if (i < 0) {
+    return false
+  }
+
+  let first = editor.firstChild
+
+  while (first && first.nodeType === Node.TEXT_NODE && !first.textContent) {
+    first = first.nextSibling
+  }
+
+  const firstText = first?.textContent ?? ''
+
+  return !firstText.trimStart().startsWith('/')
+}
+
 export function useComposerTrigger({
   at,
   draftRef,
@@ -124,6 +200,9 @@ export function useComposerTrigger({
     setTriggerActiveExplicit(false)
   }, [])
 
+  // A `/` source with no adapter offers no menu (the onboarding chat before its setup ends).
+  const slashOff = !slash.adapter
+
   const refreshTrigger = useCallback(() => {
     const editor = editorRef.current
 
@@ -131,7 +210,11 @@ export function useComposerTrigger({
       return
     }
 
-    // Fast-bail: if neither `@` nor `/` appears in the current draft, there's
+    if (!trigger && caretInPlainProseWord(editor)) {
+      return
+    }
+
+    // Fast-bail: if neither `@`, `/` nor `:` appears in the current draft, there's
     // nothing for `detectTrigger` to match. Use `textContent` (cheap browser-
     // native walk) for the precondition check rather than `composerPlainText`
     // (recursive child walk with chip-aware logic). Only when a trigger char
@@ -148,7 +231,8 @@ export function useComposerTrigger({
     }
 
     const before = textBeforeCaret(editor)
-    const found = detectTrigger(before ?? composerPlainText(editor))
+    const typed = detectTrigger(before ?? composerPlainText(editor))
+    const found = slashOff && typed?.kind === '/' ? null : typed
 
     // A text-only command has no completion screen once its prose begins. Mixed
     // commands such as /goal stay live so their finite subcommands can still be
@@ -163,7 +247,11 @@ export function useComposerTrigger({
         ? null
         : found
 
-    setTrigger(detected)
+    // Re-detecting the same token (the input flush, then the keyup for the same
+    // keystroke; or a caret move inside an unchanged prefix) used to install a
+    // fresh object and re-render the composer plus re-run the item search. Keep
+    // the previous state when every field that shapes the popover is identical.
+    setTrigger(previous => (sameTriggerState(previous, detected) ? previous : detected))
 
     // Only reset the highlight when the trigger actually changed (opened, or
     // the query/kind differs). Re-detecting the *same* trigger — e.g. on a
@@ -172,7 +260,7 @@ export function useComposerTrigger({
     if (detected?.kind !== trigger?.kind || detected?.query !== trigger?.query) {
       resetTriggerActive()
     }
-  }, [editorRef, resetTriggerActive, trigger])
+  }, [editorRef, resetTriggerActive, slashOff, trigger])
 
   const triggerAdapter: Unstable_TriggerAdapter | null =
     trigger?.kind === '@'

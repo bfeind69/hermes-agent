@@ -1,38 +1,51 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useStore } from '@nanostores/react'
+import { type ReactNode, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
+import { useRemoteSetup } from '@/components/remote-setup/use-remote-setup'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Input } from '@/components/ui/input'
+import { Loader } from '@/components/ui/loader'
 import type {
   DesktopConnectionKind,
   DesktopConnectionsRegistry,
   DesktopRegistryConnection,
   DesktopRegistryConnectionInput
 } from '@/global'
-import { useI18n } from '@/i18n'
+import { type Translations, useI18n } from '@/i18n'
+import {
+  CONNECTION_SEARCH_THRESHOLD,
+  connectionMatchesQuery,
+  sortConnectionsForDisplay
+} from '@/lib/connection-display'
 import { triggerHaptic } from '@/lib/haptics'
-import { Cloud, Globe, Loader2, Monitor, Pencil, Plus, RefreshCw, Terminal, Trash2 } from '@/lib/icons'
+import { Globe, Loader2, Plus, RefreshCw, SearchIcon } from '@/lib/icons'
+import { $activeConnectionId, setConnectionsRegistry } from '@/store/connections'
+import { refreshFleetRoster } from '@/store/fleet-roster'
 import { notify, notifyError } from '@/store/notifications'
+import { usePortalShell } from '@/store/shell-variant'
 
-import { EmptyState, ListRow, Pill, SectionHeading } from './primitives'
+import { useCloudRegistryWiring } from './cloud-machines-panel'
+import { ConnectionEditorFields } from './connection-editor'
+import { type ConnectionKindMeta, ConnectionRow, ConnectionsEmpty } from './connection-row'
+import { disconnectSavedConnection } from './disconnect-connection'
+import { useUpdateAllMachines } from './machine-version'
+import { SettingsPageHeaderActions } from './page-header-slot'
+import { SectionHeading, SettingsBreadcrumbContext, ToggleRow } from './primitives'
+import { SettingsAddRow, SettingsCard, SettingsDisclosure, SettingsGroup } from './settings-card'
+import { useSettingsPagesCopy } from './settings-pages-copy'
 
-const KIND_ICONS: Record<DesktopConnectionKind, typeof Globe> = {
-  cloud: Cloud,
-  local: Monitor,
-  remote: Globe,
-  ssh: Terminal
-}
+const NO_CONNECTIONS: readonly DesktopRegistryConnection[] = []
 
-interface EditorState {
+export interface EditorState {
   // null id → creating a new connection.
   id: null | string
   kind: DesktopConnectionKind
   label: string
-  url: string
-  authMode: 'oauth' | 'token'
-  token: string
   host: string
   keyPath: string
+  remoteHermesPath: string
+  agentExec: boolean
   // ssh remote profile, hydrated on edit so the duplicate key matches the
   // main-process one (user@host:port + profile); the editor doesn't expose it.
   remoteProfile: string
@@ -49,9 +62,6 @@ function editorFromConnection(conn: DesktopRegistryConnection): EditorState {
     id: conn.id,
     kind: conn.kind,
     label: conn.label,
-    url: conn.url || '',
-    authMode: conn.authMode || 'token',
-    token: '',
     // Reconstruct the composite the single ssh host field displays. The save
     // payload sends ONLY this string (never separate user/port), because
     // normalizeSshConfig gives explicit user/port fields precedence over the
@@ -59,6 +69,8 @@ function editorFromConnection(conn: DesktopRegistryConnection): EditorState {
     // would silently resurrect the old values.
     host: conn.host ? `${conn.user ? `${conn.user}@` : ''}${conn.host}${conn.port ? `:${conn.port}` : ''}` : '',
     keyPath: conn.keyPath || '',
+    remoteHermesPath: conn.remoteHermesPath || '',
+    agentExec: Boolean(conn.agentExec),
     remoteProfile: conn.remoteProfile || '',
     headers: (conn.headerNames || []).map(name => ({ name, stored: true, value: '' }))
   }
@@ -69,11 +81,10 @@ function emptyEditor(kind: DesktopConnectionKind): EditorState {
     id: null,
     kind,
     label: '',
-    url: '',
-    authMode: 'token',
-    token: '',
     host: '',
     keyPath: '',
+    remoteHermesPath: '',
+    agentExec: false,
     remoteProfile: '',
     headers: []
   }
@@ -119,7 +130,7 @@ export function sshCompositeKey(composite: string): string {
  * Returns the existing entry the candidate collides with, or null.
  */
 export function findDuplicateConnection(
-  editor: Pick<EditorState, 'host' | 'id' | 'kind' | 'remoteProfile' | 'url'>,
+  editor: Pick<EditorState, 'host' | 'id' | 'kind' | 'remoteProfile'> & { url: string },
   connections: DesktopRegistryConnection[]
 ): DesktopRegistryConnection | null {
   if (editor.kind === 'local') {
@@ -160,46 +171,118 @@ export function findDuplicateConnection(
   )
 }
 
-/**
- * Display-only same-backend hint: when two registered connections report the
- * same /api/status install_id, they are one physical backend registered under
- * two addresses (hostname + Tailscale IP). Returns the label of the FIRST
- * earlier sibling sharing this connection's id, or null. Never blocks or
- * deletes — dual routes are legitimate failover config; the roster already
- * collapses the duplicate bot rows.
- */
-export function sameBackendPeerLabel(
-  conn: Pick<DesktopRegistryConnection, 'id' | 'installId'>,
-  connections: Pick<DesktopRegistryConnection, 'id' | 'installId' | 'label'>[]
-): null | string {
-  if (!conn.installId) {
-    return null
-  }
+function scrollableAncestor(element: HTMLElement): HTMLElement | null {
+  let parent = element.parentElement
 
-  for (const other of connections) {
-    if (other.id === conn.id) {
-      // Only rows AFTER the first occurrence carry the hint, so exactly one
-      // of a same-backend pair is annotated (the later-listed one).
-      return null
+  while (parent) {
+    if (/(auto|scroll)/.test(window.getComputedStyle(parent).overflowY)) {
+      return parent
     }
 
-    if (other.installId === conn.installId) {
-      return other.label
-    }
+    parent = parent.parentElement
   }
 
   return null
 }
 
 /**
+ * Another window, the other host (native Desktop or a Webapp tab: they share one list) or a
+ * registry repair changed the list: show it without a spinner or closing an open editor.
+ */
+function useRegistryChanges(
+  bridge: Window['hermesDesktop']['connections'],
+  publish: (next: DesktopConnectionsRegistry) => void
+): void {
+  useEffect(
+    () =>
+      bridge?.onChanged?.(() => {
+        void bridge
+          .list()
+          .then(publish)
+          .catch(() => undefined)
+      }),
+    [bridge, publish]
+  )
+}
+
+function duplicateMessage(
+  kind: DesktopConnectionKind,
+  label: string,
+  s: Translations['settings']['connections']
+): string {
+  return kind === 'local' ? s.duplicateLocal : kind === 'ssh' ? s.duplicateSsh(label) : s.duplicateUrl(label)
+}
+
+/** The rows the search shows: only past the threshold does the query filter. */
+function searchedConnections(
+  sorted: DesktopRegistryConnection[],
+  query: string,
+  kindMeta: ConnectionKindMeta
+): { displayedConnections: DesktopRegistryConnection[]; effectiveSearchQuery: string; showSearch: boolean } {
+  const showSearch = sorted.length >= CONNECTION_SEARCH_THRESHOLD
+  const effectiveSearchQuery = showSearch ? query : ''
+
+  return {
+    displayedConnections: sorted.filter(connection =>
+      connectionMatchesQuery(connection, effectiveSearchQuery, [kindMeta[connection.kind].label])
+    ),
+    effectiveSearchQuery,
+    showSearch
+  }
+}
+
+/** A compose form (`compose` set) re-opens empty after every save or cancel. */
+function useComposeEditor(
+  compose: 'remote' | 'ssh' | undefined,
+  editor: EditorState | null,
+  open: (next: EditorState) => void
+): void {
+  useEffect(() => {
+    if (compose && !editor) {
+      open(emptyEditor(compose))
+    }
+  })
+}
+
+function ComposeCard({ dialogs, fields }: { dialogs: ReactNode; fields: ReactNode }) {
+  return fields ? (
+    <>
+      <SettingsCard className="gateway-connection-editor">{fields}</SettingsCard>
+      {dialogs}
+    </>
+  ) : null
+}
+
+/**
  * The connections registry section of Settings → Gateways: manage the named
  * agent sources (local runtime + any number of remote gateways / Hermes Cloud
- * instances / SSH hosts). Storage-level management — the active/primary
+ * machines / SSH hosts). Storage-level management — the active/primary
  * switchover UX is the connection-mode controls above this section.
  */
-export function ConnectionsRegistrySection() {
+interface ConnectionsRegistrySectionProps {
+  /** Page-owned rows the redesign files under Advanced, after the launch policy's own row. */
+  advanced?: ReactNode
+  /** How many settings `advanced` holds, for the disclosure's count badge. */
+  advancedCount?: number
+  /** Redesign-only: sections the page files under the saved-connections card, above Advanced
+   *  (This computer, the Web access link), so Advanced stays the page's last section. */
+  afterMachines?: ReactNode
+  /** Only a new-connection form of this kind, kept open (the Webapp's Remote and SSH cards). */
+  compose?: 'remote' | 'ssh'
+}
+
+export function ConnectionsRegistrySection({
+  advanced,
+  advancedCount = 0,
+  afterMachines,
+  compose
+}: ConnectionsRegistrySectionProps = {}) {
+  const hasBreadcrumb = useContext(SettingsBreadcrumbContext)
   const { t } = useI18n()
   const s = t.settings.connections
+  const pages = useSettingsPagesCopy()
+  const redesign = usePortalShell()
+  const activeConnectionId = useStore($activeConnectionId)
   const [registry, setRegistry] = useState<DesktopConnectionsRegistry | null>(null)
   const [loading, setLoading] = useState(true)
   const [editor, setEditor] = useState<EditorState | null>(null)
@@ -208,14 +291,51 @@ export function ConnectionsRegistrySection() {
   const [testingId, setTestingId] = useState<null | string>(null)
   const [removeTarget, setRemoveTarget] = useState<DesktopRegistryConnection | null>(null)
   const [plainTextConfirm, setPlainTextConfirm] = useState(false)
-  const [updatingAll, setUpdatingAll] = useState(false)
+  const [launchModeBusy, setLaunchModeBusy] = useState(false)
+  const [searchQuery, setSearchQuery] = useState('')
+  const searchInputRef = useRef<HTMLInputElement>(null)
+  const pendingSearchTopRef = useRef<null | number>(null)
   // Inline duplicate rejection from the save path (dedupe is also enforced in
   // the main process, so a crafted payload can't slip past the UI check).
   const [dupeError, setDupeError] = useState<null | string>(null)
 
-  const bridge = window.hermesDesktop?.connections
+  // The draft's auth mode lives inside the remote-setup state below; the
+  // sign-in identity callback runs at login time (after that state exists),
+  // so it reads the mode through this ref rather than the render-time closure.
+  const remoteAuthModeRef = useRef<'oauth' | 'token'>('token')
 
+  const remote = useRemoteSetup({
+    host: 'registry',
+    enabled: editor?.kind === 'remote' || editor?.kind === 'cloud',
+    onNotice: notify,
+    // The registry draft can sign in BEFORE it is saved: the login carries
+    // the draft's identity so the main process settles the id the save will
+    // reuse and writes the session into the jar the saved connection reads.
+    // The kind/authMode gate in oauth-partition.ts decides WHICH jar that is:
+    // a cookie-auth remote draft gets its own; cloud and token drafts share
+    // the legacy jar, exactly what they resolve to after the save. Pin the
+    // settled id into the draft so Save reuses it.
+    oauthLoginIdentity: () => ({
+      connectionId: editor?.id ?? null,
+      label: editor?.label ?? '',
+      kind: editor?.kind,
+      authMode: editor?.kind === 'cloud' ? 'oauth' : remoteAuthModeRef.current
+    }),
+    onOAuthLoginSettled: settledId => {
+      setEditor(prev => (prev && !prev.id ? { ...prev, id: settledId } : prev))
+    }
+  })
+
+  remoteAuthModeRef.current = remote.credentials.authMode
+
+  const bridge = window.hermesDesktop?.connections
+  const cloud = useCloudRegistryWiring(editor, s.removeConfirmDesc, registry?.connections)
   const hasLocal = Boolean(registry?.connections.some(c => c.kind === 'local'))
+
+  const publishRegistry = useCallback((next: DesktopConnectionsRegistry) => {
+    setRegistry(next)
+    setConnectionsRegistry(next)
+  }, [])
 
   const load = useCallback(async () => {
     if (!bridge) {
@@ -227,25 +347,34 @@ export function ConnectionsRegistrySection() {
     setLoading(true)
 
     try {
-      setRegistry(await bridge.list())
+      publishRegistry(await bridge.list())
     } catch (err) {
       notifyError(err, s.loadFailed)
     } finally {
       setLoading(false)
     }
-  }, [bridge, s.loadFailed])
+  }, [bridge, publishRegistry, s.loadFailed])
 
   useEffect(() => {
     void load()
   }, [load])
+  useRegistryChanges(bridge, publishRegistry)
 
-  const openEditor = (next: EditorState | null) => {
+  const openEditor = (next: EditorState | null, saved?: DesktopRegistryConnection): void => {
     setDupeError(null)
+    remote.reset({
+      url: saved?.url || '',
+      authMode: next?.kind === 'cloud' ? 'oauth' : saved?.authMode || 'token',
+      tokenSet: saved?.tokenSet ?? false,
+      tokenPreview: saved?.tokenPreview ?? null
+    })
     setEditor(next)
   }
 
+  useComposeEditor(compose, editor, openEditor)
+
   const save = useCallback(
-    async (allowPlainTextToken = false) => {
+    async (allowPlainTextToken: boolean = false): Promise<void> => {
       if (!bridge || !editor) {
         return
       }
@@ -253,16 +382,10 @@ export function ConnectionsRegistrySection() {
       // Duplicate prevention lives in the save path (not just a disabled
       // button): reject a candidate that collides with an existing entry with
       // an inline error before anything crosses the IPC boundary.
-      const dupe = findDuplicateConnection(editor, registry?.connections ?? [])
+      const dupe = findDuplicateConnection({ ...editor, url: remote.credentials.url }, registry?.connections ?? [])
 
       if (dupe) {
-        setDupeError(
-          editor.kind === 'local'
-            ? s.duplicateLocal
-            : editor.kind === 'ssh'
-              ? s.duplicateSsh(dupe.label)
-              : s.duplicateUrl(dupe.label)
-        )
+        setDupeError(duplicateMessage(editor.kind, dupe.label, s))
 
         return
       }
@@ -281,11 +404,11 @@ export function ConnectionsRegistrySection() {
         }
 
         if (editor.kind === 'remote' || editor.kind === 'cloud') {
-          payload.url = editor.url
-          payload.authMode = editor.authMode
+          payload.url = remote.payload.remoteUrl
+          payload.authMode = editor.kind === 'cloud' ? 'oauth' : remote.credentials.authMode
 
-          if (editor.token.trim()) {
-            payload.token = editor.token.trim()
+          if (editor.kind === 'remote' && remote.payload.remoteToken) {
+            payload.token = remote.payload.remoteToken
           }
 
           if (allowPlainTextToken) {
@@ -309,10 +432,12 @@ export function ConnectionsRegistrySection() {
           // of truth — never send separate user/port (see editorFromConnection).
           payload.host = editor.host
           payload.keyPath = editor.keyPath || undefined
+          payload.remoteHermesPath = editor.remoteHermesPath.trim()
+          payload.agentExec = editor.agentExec
         }
 
         const result = await bridge.save(payload)
-        setRegistry(result.registry)
+        publishRegistry(result.registry)
         setEditor(null)
         setPlainTextConfirm(false)
       } catch (err) {
@@ -323,8 +448,8 @@ export function ConnectionsRegistrySection() {
           !allowPlainTextToken &&
           registry?.secureTokenStorage === false &&
           editor.kind === 'remote' &&
-          editor.authMode === 'token' &&
-          editor.token.trim()
+          remote.credentials.authMode === 'token' &&
+          remote.credentials.token.trim()
         ) {
           setPlainTextConfirm(true)
 
@@ -336,7 +461,16 @@ export function ConnectionsRegistrySection() {
         setSaving(false)
       }
     },
-    [bridge, editor, registry?.connections, registry?.secureTokenStorage, s]
+    [
+      bridge,
+      editor,
+      remote.credentials,
+      remote.payload,
+      publishRegistry,
+      registry?.connections,
+      registry?.secureTokenStorage,
+      s
+    ]
   )
 
   const remove = useCallback(async () => {
@@ -344,18 +478,25 @@ export function ConnectionsRegistrySection() {
       return
     }
 
-    setBusyId(removeTarget.id)
+    const target = removeTarget
+    setBusyId(target.id)
 
     try {
-      const result = await bridge.remove(removeTarget.id)
-      setRegistry(result.registry)
+      await disconnectSavedConnection(target.id, {
+        activeConnectionId,
+        onRegistry: publishRegistry
+      })
+
+      if (cloud.origins.has(target.id) || target.kind === 'cloud') {
+        void cloud.refreshSnapshot()
+      }
     } catch (err) {
       notifyError(err, s.removeFailed)
     } finally {
       setBusyId(null)
       setRemoveTarget(null)
     }
-  }, [bridge, removeTarget, s.removeFailed])
+  }, [activeConnectionId, bridge, cloud, publishRegistry, removeTarget, s.removeFailed])
 
   const makePrimary = useCallback(
     async (id: string) => {
@@ -367,14 +508,34 @@ export function ConnectionsRegistrySection() {
 
       try {
         const result = await bridge.setPrimary(id)
-        setRegistry(result.registry)
+        publishRegistry(result.registry)
       } catch (err) {
         notifyError(err, s.saveFailed)
       } finally {
         setBusyId(null)
       }
     },
-    [bridge, s.saveFailed]
+    [bridge, publishRegistry, s.saveFailed]
+  )
+
+  const setLaunchMode = useCallback(
+    async (mode: 'last-used' | 'primary') => {
+      if (!bridge?.setLaunchMode) {
+        return
+      }
+
+      setLaunchModeBusy(true)
+
+      try {
+        const result = await bridge.setLaunchMode(mode)
+        publishRegistry(result.registry)
+      } catch (err) {
+        notifyError(err, s.saveFailed)
+      } finally {
+        setLaunchModeBusy(false)
+      }
+    },
+    [bridge, publishRegistry, s.saveFailed]
   )
 
   const test = useCallback(
@@ -391,6 +552,9 @@ export function ConnectionsRegistrySection() {
 
         if (reachable) {
           notify({ title: conn.label, message: s.testOk })
+          // A successful Test may have warmed a cold OAuth session that the
+          // roster missed; explicit recovery should bypass its cache window.
+          void refreshFleetRoster({ force: true })
         } else {
           notifyError(new Error(result.error || conn.label), s.testFailed)
         }
@@ -403,348 +567,137 @@ export function ConnectionsRegistrySection() {
     [bridge, s.testFailed, s.testOk]
   )
 
-  // Fan out `hermes update` to every eligible source; per-connection results
-  // land as individual toasts so one dead box doesn't hide the others.
-  const updateAll = useCallback(async () => {
-    if (!bridge?.updateAll) {
+  const kindMeta = useMemo<ConnectionKindMeta>(
+    () => ({
+      cloud: { desc: s.kindCloudDesc, label: s.kindCloud },
+      local: { desc: s.kindLocalDesc, label: s.kindLocal },
+      remote: { desc: s.kindRemoteDesc, label: s.kindRemote },
+      ssh: { desc: s.kindSshDesc, label: s.kindSsh }
+    }),
+    [s]
+  )
+
+  const { available: canUpdateAll, busy: updatingAll, run: updateAll } = useUpdateAllMachines(
+    registry?.connections ?? NO_CONNECTIONS
+  )
+
+  const sortedConnections = useMemo(
+    () => sortConnectionsForDisplay(registry?.connections ?? []),
+    [registry?.connections]
+  )
+
+  const { displayedConnections, effectiveSearchQuery, showSearch } = searchedConnections(
+    sortedConnections,
+    searchQuery,
+    kindMeta
+  )
+
+  useLayoutEffect(() => {
+    const previousTop = pendingSearchTopRef.current
+    const input = searchInputRef.current
+
+    pendingSearchTopRef.current = null
+
+    if (previousTop == null || !input) {
       return
     }
 
-    setUpdatingAll(true)
+    const scroller = scrollableAncestor(input)
 
-    try {
-      const { results } = await bridge.updateAll()
-
-      for (const row of results) {
-        if (row.ok) {
-          notify({ title: row.label, message: row.detail || s.updateAllDone })
-        } else if (row.skipped && row.reason === 'cloud-managed') {
-          notify({ title: row.label, message: s.updateSkippedCloud })
-        } else {
-          notifyError(new Error(row.error || row.detail || row.reason || row.label), s.updateAllFailed)
-        }
-      }
-    } catch (err) {
-      notifyError(err, s.updateAllFailed)
-    } finally {
-      setUpdatingAll(false)
+    if (!scroller) {
+      return
     }
-  }, [bridge, s.updateAllDone, s.updateAllFailed, s.updateSkippedCloud])
 
-  const kindMeta: Record<DesktopConnectionKind, { label: string; desc: string }> = {
-    cloud: { desc: s.kindCloudDesc, label: s.kindCloud },
-    local: { desc: s.kindLocalDesc, label: s.kindLocal },
-    remote: { desc: s.kindRemoteDesc, label: s.kindRemote },
-    ssh: { desc: s.kindSshDesc, label: s.kindSsh }
+    const delta = input.getBoundingClientRect().top - previousTop
+
+    if (Math.abs(delta) > 0.5) {
+      scroller.scrollTop += delta
+    }
+  }, [displayedConnections.length, effectiveSearchQuery])
+
+  const updateSearchQuery = (nextQuery: string) => {
+    pendingSearchTopRef.current = searchInputRef.current?.getBoundingClientRect().top ?? null
+    setSearchQuery(nextQuery)
   }
 
   if (!bridge) {
     return null
   }
 
-  return (
-    <div className="mt-8 border-t border-border/60 pt-6">
-      <SectionHeading icon={Globe} title={s.title} />
-      <p className="mb-1 text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">{s.intro}</p>
-      {/* Storage-only slice: be explicit that routing consumption is staged so
-          "Make primary" isn't read as an immediate connection switch. */}
-      <p className="mb-4 text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
-        {s.stagedNote}
-      </p>
+  const searchField = !loading && showSearch && (
+    <Input
+      aria-label={s.searchPlaceholder}
+      containerClassName="mt-3 mb-0 w-full max-w-sm"
+      onChange={event => updateSearchQuery(event.target.value)}
+      placeholder={s.searchPlaceholder}
+      prefix={<SearchIcon className="size-3.5" />}
+      ref={searchInputRef}
+      size="sm"
+      type="search"
+      value={searchQuery}
+    />
+  )
 
-      {loading ? (
-        <div className="flex items-center gap-2 py-3 text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
-          <Loader2 className="size-4 animate-spin" />
-        </div>
-      ) : !registry || registry.connections.length === 0 ? (
-        <EmptyState title={s.empty} />
-      ) : (
-        registry.connections.map(conn => {
-          const Icon = KIND_ICONS[conn.kind]
-          const isPrimary = registry.primary === conn.id
-          const busy = busyId === conn.id
-          // Display-only: this connection is a second address for a backend
-          // already registered under another entry (same install_id).
-          const sameBackendPeer = sameBackendPeerLabel(conn, registry.connections)
+  const connectionRows = loading ? (
+    <div className="flex justify-center py-4">
+      <Loader className="size-6 text-(--ui-text-tertiary)" label={t.common.loading} type="rose-curve" />
+    </div>
+  ) : !registry || registry.connections.length === 0 ? (
+    <ConnectionsEmpty title={s.empty} />
+  ) : displayedConnections.length === 0 ? (
+    <ConnectionsEmpty title={s.noSearchResults} />
+  ) : (
+    displayedConnections.map(conn => (
+      <ConnectionRow
+        busy={busyId === conn.id}
+        cloudOrigin={cloud.origins.get(conn.id)}
+        conn={conn}
+        isCurrent={activeConnectionId === conn.id}
+        isPrimary={registry.primary === conn.id}
+        key={conn.id}
+        kindMeta={kindMeta}
+        onEdit={() => openEditor(editorFromConnection(conn), conn)}
+        onMakePrimary={() => void makePrimary(conn.id)}
+        onRemove={() => setRemoveTarget(conn)}
+        onTest={() => void test(conn)}
+        peers={sortedConnections}
+        testing={testingId === conn.id}
+      />
+    ))
+  )
 
-          const baseDescription =
-            conn.kind === 'ssh'
-              ? `${kindMeta[conn.kind].label} · ${conn.user ? `${conn.user}@` : ''}${conn.host}${conn.port ? `:${conn.port}` : ''}`
-              : conn.url
-                ? `${kindMeta[conn.kind].label} · ${conn.url}`
-                : kindMeta[conn.kind].desc
+  const editorFields = editor && (
+    <ConnectionEditorFields
+      cloud={cloud.editorCloud}
+      dupeError={dupeError}
+      editor={editor}
+      hasLocal={hasLocal}
+      kindLocked={Boolean(compose)}
+      kindMeta={kindMeta}
+      onCancel={() => openEditor(null)}
+      onDupeErrorChange={setDupeError}
+      onEditorChange={setEditor}
+      onSave={() => void save()}
+      remote={remote}
+      saving={saving}
+    />
+  )
 
-          return (
-            <ListRow
-              action={
-                <div className="flex items-center gap-2">
-                  <Button
-                    disabled={testingId === conn.id}
-                    onClick={() => {
-                      triggerHaptic('selection')
-                      void test(conn)
-                    }}
-                    size="sm"
-                    variant="outline"
-                  >
-                    {testingId === conn.id ? <Loader2 className="size-3.5 animate-spin" /> : s.testConnection}
-                  </Button>
-                  {!isPrimary && (
-                    <Button disabled={busy} onClick={() => void makePrimary(conn.id)} size="sm" variant="outline">
-                      {s.makePrimary}
-                    </Button>
-                  )}
-                  {conn.kind !== 'local' && (
-                    <>
-                      <Button
-                        aria-label={s.editConnection}
-                        onClick={() => openEditor(editorFromConnection(conn))}
-                        size="icon-sm"
-                        variant="ghost"
-                      >
-                        <Pencil className="size-3.5" />
-                      </Button>
-                      <Button
-                        aria-label={s.removeConnection}
-                        disabled={busy}
-                        onClick={() => setRemoveTarget(conn)}
-                        size="icon-sm"
-                        variant="ghost"
-                      >
-                        {busy ? <Loader2 className="size-3.5 animate-spin" /> : <Trash2 className="size-3.5" />}
-                      </Button>
-                    </>
-                  )}
-                </div>
-              }
-              description={
-                sameBackendPeer ? `${baseDescription} · ${s.sameBackendHint(sameBackendPeer)}` : baseDescription
-              }
-              key={conn.id}
-              title={
-                <span className="flex items-center gap-2">
-                  <Icon className="size-4 shrink-0 text-muted-foreground" />
-                  <span className="truncate">{conn.label}</span>
-                  {isPrimary && <Pill tone="primary">{s.primaryPill}</Pill>}
-                  {conn.kind === 'local' && <Pill>{s.managedPill}</Pill>}
-                </span>
-              }
-            />
-          )
-        })
-      )}
+  const launchPolicy = (
+    <ConnectionLaunchPolicy
+      available={Boolean(bridge?.setLaunchMode)}
+      busy={launchModeBusy}
+      loading={loading}
+      onChange={setLaunchMode}
+      registry={registry}
+    />
+  )
 
-      {editor ? (
-        <div className="mt-4 space-y-3 rounded-lg border border-border/60 p-4">
-          <div className="grid grid-cols-2 gap-2 @2xl:grid-cols-4">
-            {/* Kind is fixed once created (buttons disable on edit). On create
-                every kind is offered; Local is disabled while the managed
-                local entry exists (the registry holds at most one). */}
-            {(editor.id ? ([editor.kind] as const) : (['local', 'cloud', 'remote', 'ssh'] as const)).map(kind => (
-              <Button
-                disabled={Boolean(editor.id) || (kind === 'local' && hasLocal)}
-                key={kind}
-                onClick={() => {
-                  setDupeError(null)
-                  setEditor({ ...editor, kind })
-                }}
-                size="sm"
-                variant={editor.kind === kind ? 'default' : 'outline'}
-              >
-                {kindMeta[kind].label}
-              </Button>
-            ))}
-          </div>
-          <p className="text-xs text-muted-foreground">{kindMeta[editor.kind].desc}</p>
-          {!editor.id && hasLocal ? <p className="text-xs text-muted-foreground">{s.localAddHint}</p> : null}
-          {!editor.id && editor.kind === 'cloud' ? (
-            <p className="text-xs text-muted-foreground">{s.cloudAddHint}</p>
-          ) : null}
-
-          <ListRow
-            action={
-              <Input
-                onChange={e => setEditor({ ...editor, label: e.target.value })}
-                placeholder={s.labelPlaceholder}
-                value={editor.label}
-              />
-            }
-            description={s.labelDesc}
-            title={s.labelTitle}
-          />
-
-          {(editor.kind === 'remote' || editor.kind === 'cloud') && (
-            <ListRow
-              action={
-                <Input
-                  onChange={e => {
-                    setDupeError(null)
-                    setEditor({ ...editor, url: e.target.value })
-                  }}
-                  placeholder="http://homelab.lan:9119"
-                  value={editor.url}
-                />
-              }
-              title={s.urlTitle}
-            />
-          )}
-
-          {editor.kind === 'remote' && (
-            <>
-              <ListRow
-                action={
-                  <div className="flex gap-2">
-                    {(['token', 'oauth'] as const).map(mode => (
-                      <Button
-                        key={mode}
-                        onClick={() => setEditor({ ...editor, authMode: mode })}
-                        size="sm"
-                        variant={editor.authMode === mode ? 'default' : 'outline'}
-                      >
-                        {mode === 'token' ? t.settings.gateway.tokenTitle : 'OAuth'}
-                      </Button>
-                    ))}
-                  </div>
-                }
-                title={t.settings.gateway.authTitle}
-              />
-              {editor.authMode === 'token' && (
-                <ListRow
-                  action={
-                    <Input
-                      onChange={e => setEditor({ ...editor, token: e.target.value })}
-                      placeholder={t.settings.gateway.pasteSessionToken}
-                      type="password"
-                      value={editor.token}
-                    />
-                  }
-                  description={t.settings.gateway.tokenDesc}
-                  title={t.settings.gateway.tokenTitle}
-                />
-              )}
-            </>
-          )}
-
-          {(editor.kind === 'remote' || editor.kind === 'cloud') && (
-            <div className="grid gap-2">
-              <div>
-                <div className="text-sm font-medium">{s.headersTitle}</div>
-                <p className="mt-1 text-xs text-muted-foreground">{s.headersDesc}</p>
-              </div>
-              {editor.headers.map((row, index) => (
-                <div className="flex items-center gap-2" key={index}>
-                  <Input
-                    className="flex-1"
-                    onChange={e =>
-                      setEditor({
-                        ...editor,
-                        headers: editor.headers.map((h, i) => (i === index ? { ...h, name: e.target.value } : h))
-                      })
-                    }
-                    placeholder="CF-Access-Client-Id"
-                    value={row.name}
-                  />
-                  <Input
-                    className="flex-1"
-                    onChange={e =>
-                      setEditor({
-                        ...editor,
-                        headers: editor.headers.map((h, i) => (i === index ? { ...h, value: e.target.value } : h))
-                      })
-                    }
-                    placeholder={row.stored ? s.headerValueSaved : s.headerValuePlaceholder}
-                    type="password"
-                    value={row.value}
-                  />
-                  <Button
-                    onClick={() => setEditor({ ...editor, headers: editor.headers.filter((_, i) => i !== index) })}
-                    size="sm"
-                    variant="ghost"
-                  >
-                    {s.headerRemove}
-                  </Button>
-                </div>
-              ))}
-              <div>
-                <Button
-                  onClick={() =>
-                    setEditor({ ...editor, headers: [...editor.headers, { name: '', stored: false, value: '' }] })
-                  }
-                  size="sm"
-                  variant="outline"
-                >
-                  {s.headerAdd}
-                </Button>
-              </div>
-            </div>
-          )}
-
-          {editor.kind === 'ssh' && (
-            <ListRow
-              action={
-                <Input
-                  onChange={e => {
-                    setDupeError(null)
-                    setEditor({ ...editor, host: e.target.value })
-                  }}
-                  placeholder="user@host:22"
-                  value={editor.host}
-                />
-              }
-              title={s.sshHostTitle}
-            />
-          )}
-
-          {dupeError ? <p className="text-xs text-destructive">{dupeError}</p> : null}
-
-          <div className="flex justify-end gap-2">
-            <Button disabled={saving} onClick={() => openEditor(null)} size="sm" variant="ghost">
-              {s.cancel}
-            </Button>
-            <Button disabled={saving || !editor.label.trim()} onClick={() => void save()} size="sm">
-              {saving ? s.saving : s.save}
-            </Button>
-          </div>
-        </div>
-      ) : (
-        <div className="mt-4 flex items-center gap-2">
-          <Button
-            onClick={() => {
-              triggerHaptic('selection')
-              openEditor(emptyEditor('remote'))
-            }}
-            size="sm"
-            variant="outline"
-          >
-            <Plus className="size-3.5" /> {s.addConnection}
-          </Button>
-          {bridge?.updateAll && (registry?.connections.length ?? 0) > 1 && (
-            <Button
-              disabled={updatingAll}
-              onClick={() => {
-                triggerHaptic('selection')
-                void updateAll()
-              }}
-              size="sm"
-              variant="outline"
-            >
-              {updatingAll ? (
-                <>
-                  <Loader2 className="size-3.5 animate-spin" /> {s.updateAllRunning}
-                </>
-              ) : (
-                <>
-                  <RefreshCw className="size-3.5" /> {s.updateAll}
-                </>
-              )}
-            </Button>
-          )}
-        </div>
-      )}
-
+  const dialogs = (
+    <>
       <ConfirmDialog
         confirmLabel={s.removeConnection}
-        description={removeTarget ? s.removeConfirmDesc(removeTarget.label) : ''}
+        description={removeTarget ? cloud.removeDescription(removeTarget) : ''}
         destructive
         onClose={() => setRemoveTarget(null)}
         onConfirm={() => remove()}
@@ -762,6 +715,156 @@ export function ConnectionsRegistrySection() {
         open={plainTextConfirm}
         title={t.settings.gateway.plainTextConfirmTitle}
       />
-    </div>
+    </>
+  )
+
+  if (compose) {
+    return <ComposeCard dialogs={dialogs} fields={editorFields} />
+  }
+
+  if (!redesign) {
+    return (
+      <div className={hasBreadcrumb ? undefined : 'mt-8 border-t border-border/60 pt-6'}>
+        <SectionHeading icon={Globe} page title={s.title} />
+        <p className="mb-1 text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">{s.intro}</p>
+        {/* Source selection lives in Sessions. Primary is the registry fallback,
+            not an immediate workspace switch. */}
+        <p className="mb-4 text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
+          {s.stagedNote}
+        </p>
+
+        {searchField}
+
+        <SettingsCard>{connectionRows}</SettingsCard>
+
+        {editor ? (
+          <div className="mt-4 space-y-3 rounded-lg border border-border/60 p-4">{editorFields}</div>
+        ) : (
+          <div className="mt-4 flex items-center gap-2">
+            <Button
+              onClick={() => {
+                triggerHaptic('selection')
+                openEditor(emptyEditor('remote'))
+              }}
+              size="sm"
+              variant="outline"
+            >
+              <Plus className="size-3.5" /> {s.addConnection}
+            </Button>
+            {canUpdateAll && (
+              <Button
+                disabled={updatingAll}
+                onClick={() => {
+                  triggerHaptic('selection')
+                  void updateAll()
+                }}
+                size="sm"
+                variant="outline"
+              >
+                {updatingAll ? (
+                  <>
+                    <Loader2 className="animate-spin" /> {s.updateAllRunning}
+                  </>
+                ) : (
+                  <>
+                    <RefreshCw /> {s.updateAll}
+                  </>
+                )}
+              </Button>
+            )}
+          </div>
+        )}
+
+        {launchPolicy}
+
+        {dialogs}
+      </div>
+    )
+  }
+
+  const updateAllRow = canUpdateAll && (
+    <SettingsAddRow
+      disabled={updatingAll}
+      icon="refresh"
+      onClick={() => {
+        triggerHaptic('selection')
+        void updateAll()
+      }}
+    >
+      {updatingAll ? s.updateAllRunning : s.updateAll}
+    </SettingsAddRow>
+  )
+
+  // Redesign (856:5142): the saved connections as one list card, the editor as its own card under
+  // it, and the launch policy plus page extras under Advanced. Adding machine is the page header's
+  // action (HADESK-627), and the fleet-wide restart rides inside Advanced with the other machine
+  // chores instead of a footer bar on the list.
+  return (
+    <>
+      <SettingsPageHeaderActions>
+        <Button
+          disabled={editor !== null}
+          onClick={() => {
+            triggerHaptic('selection')
+            openEditor(emptyEditor('remote'))
+          }}
+          type="button"
+          variant="secondary"
+        >
+          <Plus className="size-4" />
+          {s.addConnection}
+        </Button>
+      </SettingsPageHeaderActions>
+      <SettingsGroup>
+        {searchField}
+        <SettingsCard>{connectionRows}</SettingsCard>
+        {editor && <SettingsCard className="gateway-connection-editor">{editorFields}</SettingsCard>}
+      </SettingsGroup>
+      {afterMachines}
+      <SettingsDisclosure
+        count={advancedCount + 1 + (updateAllRow ? 1 : 0)}
+        description={pages.gateway.advancedDesc}
+        title={t.settings.sections.advanced}
+      >
+        {advanced}
+        {launchPolicy}
+        {updateAllRow && <SettingsCard>{updateAllRow}</SettingsCard>}
+      </SettingsDisclosure>
+      {dialogs}
+    </>
+  )
+}
+
+function ConnectionLaunchPolicy({
+  available,
+  busy,
+  loading,
+  onChange,
+  registry
+}: {
+  available: boolean
+  busy: boolean
+  loading: boolean
+  onChange: (mode: 'last-used' | 'primary') => Promise<void>
+  registry: DesktopConnectionsRegistry | null
+}) {
+  const { t } = useI18n()
+  const s = t.settings.connections
+
+  // A registry reduced to local-only still needs its launch policy editable (#90174).
+  if (loading || !registry) {
+    return null
+  }
+
+  return (
+    <SettingsCard classicClassName="mt-6 border-t border-border/60 pt-4">
+      <ToggleRow
+        checked={registry.launchMode === 'last-used'}
+        description={s.launchModeDesc}
+        disabled={busy || !available}
+        label={s.launchModeTitle}
+        onChange={enabled => void onChange(enabled ? 'last-used' : 'primary')}
+      />
+    </SettingsCard>
   )
 }
