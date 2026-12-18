@@ -521,7 +521,7 @@ refactor/descripcion   # Reestructuración de código
 
 ### Antes de enviar
 
-1. **Ejecutar tests**: `scripts/run_tests.sh` (recomendado; igual que CI) o `pytest tests/ -v` con el venv del proyecto activado
+1. **Ejecutar tests**: `just test <rutas>` (`scripts/run_tests.sh`) para el mismo entorno y aislamiento por archivo que CI
 2. **Probar manualmente**: Ejecuta `hermes` y ejercita la ruta de código que cambiaste
 3. **Verificar impacto multiplataforma**: Si tocas E/S de archivos, gestión de procesos o manejo del terminal, considera macOS, Linux y WSL2
 4. **Mantén los PRs enfocados**: Un cambio lógico por PR. No mezcles una corrección de error con una refactorización con una nueva funcionalidad.
